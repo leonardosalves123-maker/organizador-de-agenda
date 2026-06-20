@@ -1,0 +1,294 @@
+// Schema do Organizador de Agenda Jurídica (PostgreSQL — Neon, plano gratuito)
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ===========================================================================
+// Organização (escritório / tenant). Cada escritório é uma caixa isolada: seus
+// usuários, equipes e espécies não são visíveis a outros escritórios. O super-admin
+// (dono do app, definido por SUPERADMIN_EMAILS) tem uma visão global à parte.
+// ===========================================================================
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  // Ativo/inativo: o super-admin pode suspender um escritório (login bloqueado).
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users     User[]
+  teams     Team[]
+  taskTypes TaskType[]
+}
+
+// ===========================================================================
+// Usuário
+// ===========================================================================
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String?
+  passwordHash String?
+  isAdmin      Boolean  @default(false)
+
+  // Escritório (tenant) ao qual o usuário pertence. Null só durante a migração.
+  orgId String?
+  org   Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  // Trava de fechamento de mês (definida pelo admin). Quando true, o usuário não
+  // pode avançar (criar tarefas / gerar plano em mês novo) enquanto houver um mês
+  // anterior em aberto com pendências. Quando false (padrão), só há alerta.
+  lockUnfinishedMonths Boolean @default(false)
+  // Permissão (concedida pelo admin) para VER os relatórios comparativos de
+  // produção do setor (dashboard: comparativo entre colaboradores e tabela por
+  // usuário), sem ser administrador. Restrito ao próprio escritório.
+  canViewReports Boolean @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Equipe (opcional) — o admin agrupa colaboradores para comparar a produtividade
+  // entre membros de uma mesma equipe no dashboard.
+  teamId String?
+  team   Team?   @relation(fields: [teamId], references: [id], onDelete: SetNull)
+
+  config        UserConfig?
+  tasks         Task[]
+  dayConfigs    DayConfig[]
+  dayBlocks     DayBlock[]
+  monthClosures MonthClosure[]
+
+  @@index([teamId])
+  @@index([orgId])
+}
+
+// Equipe (grupo de colaboradores) — gerida pelo administrador. Serve para filtrar
+// e comparar a produtividade entre os membros de uma mesma equipe no dashboard.
+model Team {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Escritório dono da equipe (nome único por escritório, não global).
+  orgId String?
+  org   Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  members User[]
+
+  // Unicidade do nome por escritório é validada na aplicação (server actions),
+  // evitando uma migração destrutiva no banco de produção.
+  @@index([orgId])
+}
+
+// Fechamento de mês por usuário. A existência de um registro = mês fechado.
+model MonthClosure {
+  id       String   @id @default(cuid())
+  userId   String
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  month    String // "YYYY-MM"
+  closedAt DateTime @default(now())
+  closedBy String? // id de quem fechou (admin ou o próprio usuário)
+
+  @@unique([userId, month])
+}
+
+// ===========================================================================
+// Configuração de parâmetros pessoais
+// ===========================================================================
+
+model UserConfig {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  workStart  String @default("08:00")
+  workEnd    String @default("18:00")
+  lunchStart String @default("12:00")
+  lunchEnd   String @default("13:00")
+
+  bufferMinutes Int @default(60)
+
+  // Meta de horas de trabalho no mês (opcional). Base do "saldo de horas livres":
+  // horas do mês − tempo estimado das tarefas pendentes.
+  monthlyHours Int?
+
+  // Quantidade de dias úteis do mês informada pelo usuário. Multiplicada pela
+  // capacidade líquida diária do expediente, dá as horas líquidas disponíveis no
+  // mês — base da clareza de tempo de execução das tarefas.
+  workingDays Int?
+
+  // Fuso horário IANA (ex.: "America/Sao_Paulo"). Usado para saber a data/hora
+  // "agora" do usuário ao planejar — o servidor (Vercel) roda em UTC. Define a
+  // partir de qual horário as tarefas de HOJE podem ser distribuídas.
+  timezone String @default("America/Sao_Paulo")
+
+  breaks       Break[]
+  weekdayRules WeekdayRule[]
+
+  updatedAt DateTime @updatedAt
+}
+
+model Break {
+  id              String     @id @default(cuid())
+  configId        String
+  config          UserConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+  startTime       String
+  durationMinutes Int
+  label           String?
+  order           Int        @default(0)
+}
+
+model WeekdayRule {
+  id       String     @id @default(cuid())
+  configId String
+  config   UserConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+
+  weekday Int
+
+  enabled Boolean @default(true)
+
+  customStart String?
+  customEnd   String?
+
+  // CSV de TaskCategory (ex: "ANALISE,PRAZO"). Use parseForbidden/serializeForbidden de src/lib/types.ts.
+  forbiddenCategories String @default("")
+
+  notes String?
+
+  @@unique([configId, weekday])
+}
+
+// ===========================================================================
+// Tarefas e dias
+// ===========================================================================
+
+// Estes "enums" são strings; a validação dos valores acontece em
+// src/lib/types.ts e via Zod nas server actions.
+//   TaskCategory: TAREFA | PRAZO | AUDIENCIA | EVENTO
+//     (Análises são PRAZO com TaskType.isAnalysis=true; Eventos = atendimentos;
+//      Audiências e Eventos aceitam horário marcado.)
+//   TaskStatus:   PENDENTE | EM_ANDAMENTO | AGUARDANDO | CONCLUIDA
+
+// Espécie de tarefa — catálogo gerido pelo administrador (ex.: "Réplica" = 120min).
+// Usado para preencher estimativa/categoria na criação, casar nomes na importação
+// (via keywords) e agrupar métricas no dashboard.
+model TaskType {
+  id               String   @id @default(cuid())
+  name             String
+  // Escritório dono da espécie (catálogo é por escritório, não global).
+  orgId            String?
+  org              Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  estimatedMinutes Int
+  category         String   @default("TAREFA")
+  // Marca espécies de "Análise" (sempre PRAZO): o motor as agenda de manhã
+  // (alta energia), preservando o perfil mesmo sem categoria ANALISE dedicada.
+  isAnalysis       Boolean  @default(false)
+  // CSV de palavras-chave para casar nomes vindos do PDF (ex.: "replica,réplica").
+  keywords         String   @default("")
+  active           Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  tasks Task[]
+
+  // Unicidade do nome por escritório é validada na aplicação (server actions).
+  @@index([orgId])
+}
+
+model Task {
+  id               String   @id @default(cuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name             String
+  category         String
+  status           String   @default("PENDENTE")
+  estimatedMinutes Int
+  // Tempo padrão de referência (da espécie/categoria) no momento da criação.
+  // estimatedMinutes é editável pelo usuário; standardMinutes fica fixo para a
+  // variância "tempo a mais que o padrão" exibida apenas ao administrador.
+  standardMinutes  Int?
+  deadline         DateTime?
+  notes            String?
+
+  // Espécie (opcional) — alimenta as métricas por tipo de atividade.
+  taskTypeId String?
+  taskType   TaskType? @relation(fields: [taskTypeId], references: [id], onDelete: SetNull)
+
+  dayAssigned DateTime?
+  startTime   String?
+  // Segmentos do plano (fracionamento): uma tarefa grande pode ser cumprida em
+  // pedaços em dias/horários diferentes. dayAssigned/startTime = 1º segmento.
+  segments    TaskSegment[]
+  fixedSlot   Boolean   @default(false)
+  // fixedDay = "manter neste dia": o motor não tira a tarefa do dia (dayAssigned),
+  // mas escolhe o horário livremente. Para tarefas/prazos que só podem ser feitos
+  // na data marcada. (fixedSlot crava também o horário — usado em audiências.)
+  fixedDay    Boolean   @default(false)
+
+  // Marca quando a tarefa foi concluída (status -> CONCLUIDA). Null se nunca concluída
+  // ou se foi reaberta. Base do dashboard de produtividade.
+  completedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, dayAssigned])
+  @@index([userId, status])
+  @@index([userId, completedAt])
+  @@index([taskTypeId])
+}
+
+model DayConfig {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date        DateTime
+  available   Boolean  @default(true)
+  customStart String?
+  customEnd   String?
+  notes       String?
+  // Quando o dia está reservado (available=false), indica se ele DESCONTA das
+  // horas líquidas do mês (feriado municipal, ponto facultativo, recesso). Quando
+  // false (padrão), é uma folga/compromisso compensado em outro dia — não reduz a
+  // carga horária do mês. Ignorado quando available=true.
+  reducesHours Boolean @default(false)
+
+  @@unique([userId, date])
+}
+
+// Segmento (pedaço) de uma tarefa no plano. Tarefas que cabem inteiras têm 1
+// segmento; as fracionadas têm vários (part/parts numeram os pedaços).
+model TaskSegment {
+  id        String   @id @default(cuid())
+  taskId    String
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  date      DateTime
+  startTime String // "HH:MM"
+  minutes   Int
+  part      Int // 1..parts
+  parts     Int
+
+  @@index([taskId])
+}
+
+// Reserva de FAIXA DE HORÁRIO de um dia (ex.: 14:00 por 120min). Diferente do
+// DayConfig (dia inteiro): o motor apenas recorta esse intervalo das janelas do
+// dia; o restante do dia continua disponível para alocação.
+model DayBlock {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date            DateTime
+  startTime       String // "HH:MM"
+  durationMinutes Int
+  notes           String?
+  createdAt       DateTime @default(now())
+
+  @@index([userId, date])
+}

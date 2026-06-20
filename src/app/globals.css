@@ -1,0 +1,16 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+  background-color: hsl(220 20% 98%);
+  color: hsl(220 13% 18%);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+}

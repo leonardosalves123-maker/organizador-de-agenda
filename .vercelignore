@@ -1,0 +1,13 @@
+# Nunca enviar segredos/config local para a Vercel.
+# As variáveis de produção vêm das Environment Variables do projeto na Vercel.
+.env
+.env.local
+.env.*.local
+
+# Banco SQLite local antigo (não usado em produção)
+prisma/dev.db
+prisma/dev.db-journal
+
+# Artefatos locais
+.next
+node_modules
